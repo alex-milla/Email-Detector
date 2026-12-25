@@ -373,7 +373,7 @@ Type=simple
 User=$SVC_USER
 WorkingDirectory=$INSTALL_DIR
 EnvironmentFile=$INSTALL_DIR/config/.env
-ExecStart=$GUNICORN --bind 0.0.0.0:$WEB_PORT --workers 2 --timeout 300 --preload $SSL_ARGS web.app:app
+ExecStart=$GUNICORN --bind 0.0.0.0:$WEB_PORT --worker-class gthread --workers 2 --threads 4 --timeout 300 --preload $SSL_ARGS web.app:app
 Restart=always
 RestartSec=5
 
@@ -423,7 +423,7 @@ fi
 
 echo "Iniciando Email Detector en http://0.0.0.0:$WEB_PORT"
 mkdir -p "$INSTALL_DIR/logs"
-exec gunicorn --bind 0.0.0.0:$WEB_PORT --workers 2 --timeout 300 \\
+exec gunicorn --bind 0.0.0.0:$WEB_PORT --worker-class gthread --workers 2 --threads 4 --timeout 300 \\
     --access-logfile "$INSTALL_DIR/logs/access.log" \\
     --error-logfile "$INSTALL_DIR/logs/error.log" \\
     \$SSL_ARGS web.app:app

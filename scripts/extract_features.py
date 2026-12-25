@@ -164,12 +164,13 @@ HTML_ATTACHMENT_MIME_TYPES = {"text/html", "application/xhtml+xml", "image/svg+x
 MAX_HTML_ATTACHMENT_BYTES = 1 * 1024 * 1024  # 1 MB por adjunto HTML
 
 
-def get_attachment_hashes(part):
+def get_attachment_hashes(part=None, payload=None):
     """
     Calcula los hashes de un adjunto (para enviar a VirusTotal).
     Devuelve MD5, SHA1 y SHA256. Omite adjuntos que excedan el tamaño máximo.
     """
-    payload = part.get_payload(decode=True)
+    if payload is None and part is not None:
+        payload = part.get_payload(decode=True)
     if not payload:
         return {}
     if len(payload) > MAX_ATTACHMENT_SIZE_BYTES:
@@ -189,59 +190,59 @@ def get_attachment_hashes(part):
     }
 
 
+def _scan_part_for_qr_codes(part, payload):
+    """
+    Escanea una parte MIME (ya decodificada) en busca de códigos QR.
+    Devuelve lista de dicts (puede estar vacía).
+    """
+    if not _QR_AVAILABLE or not payload:
+        return []
+
+    ctype = part.get_content_type()
+    if ctype not in QR_SCAN_MIME_TYPES:
+        return []
+
+    found = []
+    cid = part.get("Content-ID", "")
+    disp = (part.get("Content-Disposition", "") or "").lower()
+    is_inline = bool(cid) or "inline" in disp
+    source = part.get_filename() or (f"<inline {cid}>" if cid else f"<{ctype}>")
+
+    qr_payloads = decode_qr_from_bytes(payload)
+    if not qr_payloads:
+        return []
+
+    for raw in qr_payloads:
+        entry = {
+            "source_filename": source,
+            "is_inline": is_inline,
+            "raw_payload": raw,
+            "is_url": raw.startswith(("http://", "https://")),
+        }
+        if entry["is_url"] and _RESOLVER_AVAILABLE:
+            try:
+                entry["resolution"] = resolve_url(raw, use_js=QR_USE_JS)
+            except Exception as e:
+                entry["resolution"] = {"error": str(e)[:200], "final": raw}
+        found.append(entry)
+    return found
+
+
 def _scan_email_for_qr_codes(msg):
     """
-    Recorre TODAS las partes MIME del correo en busca de imágenes
-    (adjuntas o inline) y decodifica cualquier QR que contengan.
-
-    Devuelve lista de dicts con info por QR encontrado:
-        {
-            "source_filename": "factura.png" o "<inline cid:abc>",
-            "is_inline": bool,
-            "raw_payload": "https://bit.ly/3xyZ",
-            "is_url": bool,
-            "resolution": {...}  # solo si is_url y _RESOLVER_AVAILABLE
-        }
+    Wrapper de compatibilidad: recorre el mensaje y escanea partes de imagen.
     """
     if not _QR_AVAILABLE:
         return []
-
     found = []
     for part in msg.walk():
         ctype = part.get_content_type()
         if ctype not in QR_SCAN_MIME_TYPES:
             continue
-
         payload = part.get_payload(decode=True)
         if not payload:
             continue
-
-        # Identificar si es inline (Content-ID) o adjunto normal
-        cid = part.get("Content-ID", "")
-        disp = (part.get("Content-Disposition", "") or "").lower()
-        is_inline = bool(cid) or "inline" in disp
-        source = part.get_filename() or (f"<inline {cid}>" if cid else f"<{ctype}>")
-
-        # Decodificar QR(s)
-        qr_payloads = decode_qr_from_bytes(payload)
-        if not qr_payloads:
-            continue
-
-        for raw in qr_payloads:
-            entry = {
-                "source_filename": source,
-                "is_inline": is_inline,
-                "raw_payload": raw,
-                "is_url": raw.startswith(("http://", "https://")),
-            }
-            # Resolver redirecciones si es URL
-            if entry["is_url"] and _RESOLVER_AVAILABLE:
-                try:
-                    entry["resolution"] = resolve_url(raw, use_js=QR_USE_JS)
-                except Exception as e:
-                    entry["resolution"] = {"error": str(e)[:200], "final": raw}
-            found.append(entry)
-
+        found.extend(_scan_part_for_qr_codes(part, payload))
     return found
 
 
@@ -473,29 +474,76 @@ def extract_features_from_eml(eml_path):
     from_header = msg.get("From", "")    or ""
     to_header   = msg.get("To", "")      or ""
 
-    # ── Extraer cuerpo (texto y HTML por separado) ──
+    # ── Extraer cuerpo, adjuntos y QR en un solo recorrido MIME ──
     MAX_BODY_CHARS = 500_000  # ~1 MB de texto, suficiente para análisis
     MAX_BODY_PART_BYTES = 2 * 1024 * 1024  # 2 MB por parte; si es mayor, omitimos
-    body_text = ""
-    body_html = ""
+    body_text_parts = []
+    body_html_parts = []
+    attachments = []
+    attachment_hashes = []
+    html_attachments = []
+    qr_codes = []
+
     for part in msg.walk():
         content_type = part.get_content_type()
-        # Evitar cargar partes enormes en memoria antes de decodificar
-        payload = part.get_payload(decode=True)
-        if payload and len(payload) > MAX_BODY_PART_BYTES:
-            continue
-        try:
-            if content_type == "text/plain":
-                body_text += (part.get_content() or "")
-            elif content_type == "text/html":
-                body_html += (part.get_content() or "")
-        except Exception:
-            pass
-        # Truncar temprano si ya superamos el límite
-        if len(body_text) > MAX_BODY_CHARS:
-            body_text = body_text[:MAX_BODY_CHARS]
-        if len(body_html) > MAX_BODY_CHARS:
-            body_html = body_html[:MAX_BODY_CHARS]
+        filename = part.get_filename()
+        ext = os.path.splitext((filename or "").lower())[1]
+
+        is_text_plain = content_type == "text/plain"
+        is_text_html = content_type == "text/html"
+        is_html_att = bool(filename) and (
+            ext in HTML_ATTACHMENT_EXTS or content_type in HTML_ATTACHMENT_MIME_TYPES
+        )
+        is_qr_image = _QR_AVAILABLE and content_type in QR_SCAN_MIME_TYPES
+        is_named_attachment = bool(filename)
+
+        needs_payload = (
+            is_text_plain or is_text_html or is_named_attachment or is_qr_image
+        )
+        payload = part.get_payload(decode=True) if needs_payload else None
+
+        if is_text_plain or is_text_html:
+            if payload and len(payload) > MAX_BODY_PART_BYTES:
+                text = ""
+            else:
+                try:
+                    text = part.get_content() or ""
+                except Exception:
+                    # Fallback: decodificar el payload ya obtenido.
+                    if payload:
+                        charset = part.get_content_charset() or "utf-8"
+                        try:
+                            text = payload.decode(charset, errors="ignore")
+                        except Exception:
+                            text = payload.decode("utf-8", errors="ignore")
+                    else:
+                        text = ""
+            if text:
+                if is_text_plain:
+                    body_text_parts.append(text)
+                else:
+                    body_html_parts.append(text)
+
+        if is_named_attachment:
+            attachments.append(filename)
+            hashes = get_attachment_hashes(payload=payload)
+            if hashes:
+                hashes["filename"] = filename
+                attachment_hashes.append(hashes)
+
+            if is_html_att and payload and len(payload) <= MAX_HTML_ATTACHMENT_BYTES:
+                content = payload.decode("utf-8", errors="ignore")[:MAX_BODY_CHARS]
+                html_attachments.append({"filename": filename, "content": content})
+
+        if is_qr_image and payload:
+            qr_codes.extend(_scan_part_for_qr_codes(part, payload))
+
+    body_text = "".join(body_text_parts)
+    if len(body_text) > MAX_BODY_CHARS:
+        body_text = body_text[:MAX_BODY_CHARS]
+    body_html = "".join(body_html_parts)
+    if len(body_html) > MAX_BODY_CHARS:
+        body_html = body_html[:MAX_BODY_CHARS]
 
     full_text = body_text if body_text else body_html
 
@@ -504,41 +552,10 @@ def extract_features_from_eml(eml_path):
     url_lengths  = [len(u) for u in urls]
     url_length_avg = sum(url_lengths) / len(url_lengths) if url_lengths else 0.0
 
-    # ── Adjuntos ──
-    attachments      = []
-    attachment_hashes = []
-    for part in msg.walk():
-        fn = part.get_filename()
-        if fn:
-            attachments.append(fn)
-            hashes = get_attachment_hashes(part)
-            if hashes:
-                hashes["filename"] = fn
-                attachment_hashes.append(hashes)
-
     has_attachment     = 1 if attachments else 0
     attachment_ext_risk = max(
         (get_attachment_risk(fn) for fn in attachments), default=0
     )
-
-    # ── Adjuntos HTML/SVG (posibles páginas señuelo ClickFix) ──
-    html_attachments = []
-    for part in msg.walk():
-        fn = part.get_filename()
-        if not fn:
-            continue
-        ext = os.path.splitext(fn.lower())[1]
-        if ext not in HTML_ATTACHMENT_EXTS and \
-                part.get_content_type() not in HTML_ATTACHMENT_MIME_TYPES:
-            continue
-        payload = part.get_payload(decode=True)
-        if not payload or len(payload) > MAX_HTML_ATTACHMENT_BYTES:
-            continue
-        content = payload.decode("utf-8", errors="ignore")[:MAX_BODY_CHARS]
-        html_attachments.append({"filename": fn, "content": content})
-
-    # ── Análisis de códigos QR (NUEVO en v2.0) ──
-    qr_codes = _scan_email_for_qr_codes(msg)
 
     # Computar features derivadas de QR
     qr_count = len(qr_codes)

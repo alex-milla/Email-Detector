@@ -422,7 +422,10 @@ def _meta_texts(soup) -> List[Tuple[str, str]]:
 def _extract_with_bs4(html_raw: str) -> List[Tuple[str, str, str]]:
     from bs4 import BeautifulSoup, Comment
 
-    soup = BeautifulSoup(html_raw, "html.parser")
+    try:
+        soup = BeautifulSoup(html_raw, "lxml")
+    except Exception:
+        soup = BeautifulSoup(html_raw, "html.parser")
     entries: List[Tuple[str, str, str]] = []
 
     # Reglas CSS de <style>: mapear selectores simples a motivos de ocultación

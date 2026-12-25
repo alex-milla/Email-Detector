@@ -4,7 +4,7 @@ predict.py — Ensemble de todos los modelos habilitados, ponderado por AUC.
 Lee DISABLED_MODELS de config/.env para excluir modelos.
 """
 
-import sys, os, json, argparse, hashlib, logging
+import sys, os, json, argparse, hashlib, logging, threading
 import numpy as np, joblib
 from datetime import datetime
 
@@ -39,6 +39,81 @@ ALL_MODELS_DIR = os.path.join(PROJECT_DIR, "models", "all_models")
 ENV_PATH       = os.path.join(PROJECT_DIR, "config", ".env")
 RESULTS_DIR    = os.path.join(PROJECT_DIR, "results")
 os.makedirs(RESULTS_DIR, exist_ok=True)
+
+_MODEL_CACHE_LOCK = threading.Lock()
+_MODEL_CACHE = {
+    "models_sig": None,
+    "models": None,
+    "metadata_sig": None,
+    "metadata": None,
+}
+
+
+def clear_model_cache():
+    """Limpia la caché de modelos/metadatos (útil tras reentrenar o en tests)."""
+    with _MODEL_CACHE_LOCK:
+        _MODEL_CACHE["models_sig"] = None
+        _MODEL_CACHE["models"] = None
+        _MODEL_CACHE["metadata_sig"] = None
+        _MODEL_CACHE["metadata"] = None
+
+
+def _stat_sig(path):
+    try:
+        st = os.stat(path)
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+
+
+def _metadata_cache_signature():
+    return (str(METADATA_PATH), _stat_sig(METADATA_PATH))
+
+
+def _load_model_metadata():
+    sig = _metadata_cache_signature()
+    with _MODEL_CACHE_LOCK:
+        if _MODEL_CACHE["metadata"] is not None and _MODEL_CACHE["metadata_sig"] == sig:
+            return _MODEL_CACHE["metadata"], None
+
+    if not os.path.exists(METADATA_PATH):
+        return None, "Modelo no encontrado. Ejecuta train_model.py"
+    try:
+        with open(METADATA_PATH) as f:
+            model_meta = json.load(f)
+    except (ValueError, OSError):
+        return None, "model_metadata.json ausente o corrupto. Reentrena el modelo."
+
+    with _MODEL_CACHE_LOCK:
+        current_sig = _metadata_cache_signature()
+        # Solo cacheamos si la firma no cambió durante la lectura.
+        if current_sig == sig:
+            _MODEL_CACHE["metadata_sig"] = sig
+            _MODEL_CACHE["metadata"] = model_meta
+    return model_meta, None
+
+
+def _models_cache_signature(metadata):
+    available = tuple(metadata.get("models_available") or [])
+    disabled = tuple(sorted(get_disabled_models()))
+    checksum_path = os.path.join(PROJECT_DIR, "models", "model_checksums.json")
+    model_files = []
+    if os.path.isdir(ALL_MODELS_DIR):
+        for name in sorted(set(available)):
+            path = os.path.join(ALL_MODELS_DIR, f"{name}.joblib")
+            model_files.append((str(name), str(path), _stat_sig(path)))
+    else:
+        for name in sorted(set(available)):
+            model_files.append((str(name), None, None))
+    return {
+        "available": available,
+        "disabled": disabled,
+        "env": (str(ENV_PATH), _stat_sig(ENV_PATH)),
+        "checksums": (str(checksum_path), _stat_sig(checksum_path)),
+        "base_model": (str(MODEL_PATH), _stat_sig(MODEL_PATH)),
+        "all_models_dir": str(ALL_MODELS_DIR),
+        "model_files": tuple(model_files),
+    }
 
 
 def get_disabled_models():
@@ -75,7 +150,7 @@ def _load_checksums():
     return {}
 
 
-def load_all_models(metadata):
+def _load_all_models_uncached(metadata):
     available = metadata.get("models_available") or []
     disabled  = get_disabled_models()
     loaded    = {}
@@ -120,15 +195,34 @@ def load_all_models(metadata):
     return loaded
 
 
+def load_all_models(metadata):
+    sig = _models_cache_signature(metadata)
+    with _MODEL_CACHE_LOCK:
+        if _MODEL_CACHE["models"] is not None and _MODEL_CACHE["models_sig"] == sig:
+            return _MODEL_CACHE["models"]
+
+    models = _load_all_models_uncached(metadata)
+
+    with _MODEL_CACHE_LOCK:
+        # Si otro hilo ya cargó la misma firma mientras cargábamos, reutilizamos.
+        if _MODEL_CACHE["models"] is not None and _MODEL_CACHE["models_sig"] == sig:
+            return _MODEL_CACHE["models"]
+        _MODEL_CACHE["models_sig"] = sig
+        _MODEL_CACHE["models"] = models
+    return models
+
+
 def ensemble_predict(models_dict, features, metadata):
     results_meta  = metadata.get("results", {})
     feature_names = metadata.get("feature_names", [])
     weighted      = np.zeros(2)
     total_w       = 0.0
     individual    = {}
+    X = None
+    if models_dict:
+        X = np.array([[features.get(fn, 0) for fn in feature_names]], dtype=float)
     for name, model in models_dict.items():
         try:
-            X      = np.array([[features.get(fn, 0) for fn in feature_names]])
             proba  = model.predict_proba(X)[0]
             weight = results_meta.get(name, {}).get("auc_test", 0.5)
             weighted += proba * weight
@@ -145,12 +239,12 @@ def ensemble_predict(models_dict, features, metadata):
     return weighted, individual
 
 
-def _clanker_predict(html_raw: str, weight: float = 0.15) -> dict:
+def _clanker_predict(html_raw: str = "", weight: float = 0.15, hidden_result=None) -> dict:
     """Genera el voto del Modelo 10 Anti-Clanker para el ensemble."""
     if not _CLANKER_AVAILABLE or not html_raw:
         return {"model": "anti_clanker", "score": 0.0, "available": False}
     try:
-        feats = extract_clanker_features(html_raw)
+        feats = extract_clanker_features(html_raw, hidden_result=hidden_result)
         score = feats.get("clanker_weighted_score", 0.0)
         return {
             "model": "anti_clanker",
@@ -276,17 +370,9 @@ def predict_email(eml_path, use_virustotal=True):
     logger.info("Analizando: %s", os.path.basename(eml_path))
     features, meta_eml = extract_features_from_eml(eml_path)
 
-    if not os.path.exists(METADATA_PATH):
-        return {"error": "Modelo no encontrado. Ejecuta train_model.py", "features": features}
-
-    try:
-        with open(METADATA_PATH) as f:
-            model_meta = json.load(f)
-    except (ValueError, OSError):
-        return {
-            "error": "model_metadata.json ausente o corrupto. Reentrena el modelo.",
-            "features": features,
-        }
+    model_meta, meta_error = _load_model_metadata()
+    if meta_error:
+        return {"error": meta_error, "features": features}
 
     threshold   = model_meta.get("threshold", 0.5)
     models_dict = load_all_models(model_meta)
@@ -304,8 +390,21 @@ def predict_email(eml_path, use_virustotal=True):
 
     # ── Anti-Clanker (solo diagnóstico) ──────────────────────────────────────
     # Las features clanker_* ya están integradas en el vector de features
-    # del ensemble. Este cálculo es solo para diagnóstico en la UI.
-    clanker_result = _clanker_predict(meta_eml.get("body_html", ""))
+    # del ensemble. Reutilizamos el cálculo ya hecho en extract_features_from_eml.
+    clanker_feats = {k: v for k, v in features.items() if k.startswith("clanker_")}
+    if clanker_feats:
+        clanker_result = {
+            "model": "anti_clanker",
+            "score": float(clanker_feats.get("clanker_weighted_score", 0.0) or 0.0),
+            "available": True,
+            "features": clanker_feats,
+            "weight": 0.15,
+        }
+    else:
+        clanker_result = _clanker_predict(
+            meta_eml.get("body_html", ""),
+            hidden_result=meta_eml.get("hidden_text"),
+        )
     if clanker_result.get("available") and clanker_result.get("score", 0) > 0:
         logger.info("Anti-Clanker: score=%.3f", clanker_result["score"])
     # ─────────────────────────────────────────────────────────────────────────

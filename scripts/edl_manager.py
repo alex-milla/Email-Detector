@@ -26,6 +26,7 @@ import socket
 import hashlib
 import logging
 import ipaddress
+import threading
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlparse, urljoin
 
@@ -632,6 +633,7 @@ class EdlIndex:
 
 
 _INDEX_CACHE = {"sig": None, "ts": 0.0, "index": None}
+_INDEX_LOCK = threading.Lock()
 
 
 def _index_signature(registry):
@@ -669,21 +671,31 @@ def load_index(force=False):
     registry = load_registry()
     signature = _index_signature(registry)
     now = time.time()
-    cached = _INDEX_CACHE
-    if (not force and cached["index"] is not None
-            and cached["sig"] == signature and (now - cached["ts"]) < CACHE_TTL):
-        return cached["index"]
+    with _INDEX_LOCK:
+        cached = _INDEX_CACHE
+        if (not force and cached["index"] is not None
+                and cached["sig"] == signature and (now - cached["ts"]) < CACHE_TTL):
+            return cached["index"]
+
     index = _build_index(registry)
-    cached["sig"] = signature
-    cached["ts"] = now
-    cached["index"] = index
+
+    with _INDEX_LOCK:
+        cached = _INDEX_CACHE
+        # Si otro hilo ya reconstruyó con la misma firma, reutilizamos.
+        if (not force and cached["index"] is not None
+                and cached["sig"] == signature):
+            return cached["index"]
+        cached["sig"] = signature
+        cached["ts"] = time.time()
+        cached["index"] = index
     return index
 
 
 def invalidate_index():
-    _INDEX_CACHE["sig"] = None
-    _INDEX_CACHE["ts"] = 0.0
-    _INDEX_CACHE["index"] = None
+    with _INDEX_LOCK:
+        _INDEX_CACHE["sig"] = None
+        _INDEX_CACHE["ts"] = 0.0
+        _INDEX_CACHE["index"] = None
 
 
 # ── Matching sobre metadatos de un correo ─────────────────────────────────────

@@ -42,6 +42,7 @@ pyzbar                    # decoder primario de QR (requiere libzbar0 del sistem
 opencv-python-headless    # decoder fallback de QR (~60 MB, sin GUI)
 Pillow                    # manipulación de imágenes
 beautifulsoup4            # parsing de meta-refresh
+lxml                       # parser HTML rápido para BeautifulSoup (fallback: html.parser)
 playwright                # detección de redirecciones JS (~300 MB con chromium)
 
 # --- Monitorización (Fase 5) ---

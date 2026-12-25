@@ -13,6 +13,11 @@ Uso:
 import math
 from collections import Counter
 
+try:
+    import numpy as _np
+except Exception:  # pragma: no cover
+    _np = None
+
 
 def calculate_entropy(text):
     """
@@ -57,9 +62,17 @@ def calculate_entropy_bytes(data):
     if not data:
         return 0.0
 
-    counter = Counter(data)
-    length  = len(data)
+    length = len(data)
+    if _np is not None:
+        try:
+            counts = _np.bincount(_np.frombuffer(data, dtype=_np.uint8), minlength=256)
+            probs = counts[counts > 0] / float(length)
+            entropy = float(-_np.sum(probs * _np.log2(probs)))
+            return round(entropy, 4)
+        except Exception:
+            pass
 
+    counter = Counter(data)
     entropy = 0.0
     for count in counter.values():
         probability = count / length
