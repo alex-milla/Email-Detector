@@ -1,8 +1,7 @@
 {
-  "version": "2.3.9",
-  "release_date": "2026-09-18",
-  "changelog": "2.3.9 - Sistema EDL: descarga y consulta local de listas externas de URLs, dominios e IPs maliciosas",
+  "version": "2.3.10",
+  "release_date": "2026-12-25",
+  "changelog": "2.3.10 - Optimizaciones de rendimiento: cache de modelos, un solo recorrido MIME, caches VT/URL y concurrencia gthread",
   "min_version": "1.0.0",
-  "zip_url": "https://github.com/alex-milla/Email-Detector/archive/v2.3.9.zip",
-  "release_id": 391563059
+  "zip_url": "https://github.com/alex-milla/Email-Detector/archive/v2.3.10.zip"
 }
